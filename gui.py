@@ -153,19 +153,39 @@ class TransferMetrics:
                 f"   ·   Duplicates: {self.duplicates}   ·   Failures: {self.failures}")
 
 
-# Fixed settings and seeds make every scenario reproducible.  With these values
-# (loss 0.4, 4 messages + FIN, up to 5 retries) the seeded loss sequences give
-# two lost packets and a completed transfer for the two "dropped" scenarios.
-SCENARIO_LOSS = 0.4
 SCENARIOS = {
     "normal": {"label": "Normal delivery", "count": 4, "timeout": 0.3, "max_retries": 5},
-    "dropped_data": {"label": "Dropped DATA", "count": 4, "timeout": 0.3, "max_retries": 5,
-                     "seed": 1},
-    "dropped_ack": {"label": "Dropped ACK", "count": 4, "timeout": 0.3, "max_retries": 5,
-                    "seed": 2},
+    "dropped_data": {"label": "Dropped DATA", "count": 4, "timeout": 0.3, "max_retries": 5},
+    "dropped_ack": {"label": "Dropped final DATA ACK", "count": 4, "timeout": 0.3, "max_retries": 5},
     "unreachable": {"label": "Unreachable destination (expected FAILED)", "count": 3,
                     "timeout": 0.3, "max_retries": 2},
 }
+
+FULL_LOG = "Full log"
+PROBE_STEPS = ("1. Lower-path probe", "2. Upper-path probe",
+               "3. Reverse-direction probe", "4. Best-effort drop")
+TRANSFER_STEPS = dict(zip(SCENARIOS, ("5. Normal reliable transfer", "6. Dropped DATA",
+                                     "7. Dropped final DATA ACK", "8. Unreachable destination")))
+DEMO_STEPS = (*PROBE_STEPS, *TRANSFER_STEPS.values())
+
+
+def demo_event_tag(step, fields):
+    event_name = fields.get("event")
+    if event_name in ("drop", "timeout", "failure"):
+        return "warning"
+    if step in PROBE_STEPS:
+        if event_name == "forward" or (event_name == "send"
+                                       and fields.get("device") == fields.get("src")):
+            return "detail"
+        if event_name == "probe_success":
+            return "success"
+    elif event_name in ("deliver", "transfer_complete"):
+        return "success"
+    elif event_name in ("retransmit", "duplicate"):
+        return "warning"
+    elif event_name == "send" and fields.get("duplicate") == "true":
+        return "detail"
+    return None
 
 
 def build_scenario(name, base_network, base_routes, source, destination):
@@ -190,14 +210,13 @@ def build_scenario(name, base_network, base_routes, source, destination):
             raise ValueError(f"{host} has no neighbor")
         return hops[0]
 
-    if name == "dropped_data":  # the source's first-hop link loses DATA
-        network["conditions"] = [{"from": source, "to": first_hop(source),
-                                  "loss": SCENARIO_LOSS, "delay_ms": 0,
-                                  "seed": plan["seed"]}]
-    elif name == "dropped_ack":  # the destination's first-hop link loses ACKs
-        network["conditions"] = [{"from": destination, "to": first_hop(destination),
-                                  "loss": SCENARIO_LOSS, "delay_ms": 0,
-                                  "seed": plan["seed"]}]
+    if name in ("dropped_data", "dropped_ack"):
+        data_drop = name == "dropped_data"
+        sender = source if data_drop else destination
+        target = ("DATA", 0) if data_drop else ("ACK", plan["count"] - 1)
+        network["conditions"] = [{"from": sender, "to": first_hop(sender),
+                                  "loss": 0, "delay_ms": 0, "seed": 0,
+                                  "drop_once": target}]
     elif name == "unreachable":  # the source's first router forgets the destination
         routes[first_hop(source)].pop(destination, None)
     plan["network_data"], plan["route_data"] = network, routes
@@ -601,7 +620,11 @@ class NetworkGUI(tk.Tk):
         self.node_items = {}
         self.node_positions = {}
         self.link_items = []
-        self.log_lines = 0
+        self.full_log = deque(maxlen=700)
+        self.demo_logs = {}
+        self.active_demo_step = None
+        self.demo_run_id = None
+        self.log_view = tk.StringVar(value=FULL_LOG)
 
         self._configure_styles()
         self._build_layout()
@@ -975,15 +998,29 @@ class NetworkGUI(tk.Tk):
         tab = ttk.Frame(notebook, padding=8)
         notebook.add(tab, text="Event log")
         tab.columnconfigure(0, weight=1)
-        tab.rowconfigure(0, weight=1)
+        tab.rowconfigure(1, weight=1)
+        controls = ttk.Frame(tab)
+        controls.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        ttk.Label(controls, text="Demo steps").pack(side="left", padx=(0, 8))
+        selector = ttk.Combobox(controls, textvariable=self.log_view,
+                                values=(FULL_LOG, *DEMO_STEPS), state="readonly", width=30)
+        selector.pack(side="left")
+        selector.bind("<<ComboboxSelected>>", self._render_log)
+        ttk.Button(controls, text="Full log", command=self._show_full_log).pack(side="left", padx=6)
+        ttk.Button(controls, text="Clear log", command=self._clear_log).pack(side="right")
         self.log_text = tk.Text(
-            tab, height=7, bg=CANVAS, fg="#b7c7dc", insertbackground=TEXT,
-            relief="flat", borderwidth=0, font=("Cascadia Mono", 9), wrap="none"
+            tab, height=7, bg=CANVAS, fg="#b7c7dc", relief="flat", borderwidth=0,
+            font=("Cascadia Mono", 9), wrap="none", state="disabled"
         )
-        self.log_text.grid(row=0, column=0, sticky="nsew")
-        ttk.Button(tab, text="Clear log", command=self._clear_log).grid(
-            row=1, column=0, sticky="e", pady=(7, 0)
-        )
+        self.log_text.grid(row=1, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(tab, orient="vertical", command=self.log_text.yview)
+        scrollbar.grid(row=1, column=1, sticky="ns")
+        horizontal = ttk.Scrollbar(tab, orient="horizontal", command=self.log_text.xview)
+        horizontal.grid(row=2, column=0, sticky="ew")
+        self.log_text.configure(yscrollcommand=scrollbar.set, xscrollcommand=horizontal.set)
+        self.log_text.tag_configure("warning", foreground=WARN)
+        self.log_text.tag_configure("success", foreground=GOOD)
+        self.log_text.tag_configure("detail", foreground=ACCENT)
 
     def _field_label(self, text):
         ttk.Label(self.sidebar, text=text, style="Muted.TLabel").pack(anchor="w", pady=(0, 4))
@@ -1072,7 +1109,7 @@ class NetworkGUI(tk.Tk):
         self.retries_var.set(str(plan["max_retries"]))
         self._refresh_route_controls()
         self._refresh_condition_controls()
-        self._start_transfer(scenario=plan["label"])
+        self._start_transfer(scenario=name)
 
     def _start_transfer(self, scenario=None):
         if self.probe_in_flight or self.transfer_in_flight:
@@ -1100,7 +1137,8 @@ class NetworkGUI(tk.Tk):
             # Reset before the worker starts so every event of this run is counted.
             self.metrics.reset(self.controller.run_id, len(settings["messages"]))
             self.transfer_var.set(self.metrics.summary())
-            self.active_scenario = scenario
+            self.active_scenario = SCENARIOS[scenario]["label"] if scenario else None
+            self._begin_demo_log(TRANSFER_STEPS.get(scenario))
             self.controller.begin_transfer(settings["messages"])
         except Exception as exc:
             self.controller.stop()
@@ -1112,7 +1150,7 @@ class NetworkGUI(tk.Tk):
             return
         self.transfer_in_flight = True
         self._set_transfer_controls(running=True)
-        prefix = f"{scenario}: " if scenario else ""
+        prefix = f"{self.active_scenario}: " if self.active_scenario else ""
         self.result_var.set(f"{prefix}transferring {len(settings['messages'])} message(s)…")
         self.status_var.set("Reliable transfer running")
         self.status_badge.configure(bg="#173c3a", fg=GOOD)
@@ -1193,6 +1231,7 @@ class NetworkGUI(tk.Tk):
             if not self._restart_network():
                 return
 
+        self._begin_demo_log(self._probe_demo_step())
         self.probe_in_flight = True
         self.send_button.configure(state="disabled")
         self.result_var.set(f"Sending {message!r}…")
@@ -1482,10 +1521,14 @@ class NetworkGUI(tk.Tk):
             self.link_items.append(item)
             for rule in self.network_data.get("conditions", []):
                 if rule["from"] == first and rule["to"] == second:
-                    label = f"→ {rule['loss']:.0%} loss / +{rule['delay_ms']:g}ms"
+                    if "drop_once" in rule:
+                        packet_type, seq = rule["drop_once"]
+                        label = f"Drop {packet_type} {seq} once"
+                    else:
+                        label = f"→ {rule['loss']:.0%} loss / +{rule['delay_ms']:g}ms"
                     self.canvas.create_text(
                         (x1 + x2) / 2, (y1 + y2) / 2 - 13,
-                        text=label, fill=BAD if rule["loss"] else WARN,
+                        text=label, fill=BAD if rule["loss"] or "drop_once" in rule else WARN,
                         font=("Segoe UI", 8, "bold")
                     )
 
@@ -1514,14 +1557,18 @@ class NetworkGUI(tk.Tk):
         )
 
     def _drain_records(self):
+        self._consume_records()
+        self.after(75, self._drain_records)
+
+    def _consume_records(self):
         self._poll_transfer()
         metrics_changed = False
         try:
             while True:
                 record = self.records.get_nowait()
                 message = record.getMessage()
-                self._append_log(self.log_handler.format(record))
                 fields = parse_event(message)
+                self._append_log(self.log_handler.format(record), fields)
                 event_name = fields.get("event")
                 metrics_changed |= self.metrics.apply(fields)
                 if event_name == "send":
@@ -1540,7 +1587,6 @@ class NetworkGUI(tk.Tk):
             pass
         if metrics_changed:
             self.transfer_var.set(self.metrics.summary())
-        self.after(75, self._drain_records)
 
     @staticmethod
     def _increment_stat(value):
@@ -1562,21 +1608,84 @@ class NetworkGUI(tk.Tk):
         except tk.TclError:
             pass
 
-    def _append_log(self, line):
-        self.log_text.configure(state="normal")
-        self.log_text.insert("end", line + "\n")
-        self.log_text.see("end")
-        self.log_lines += 1
-        if self.log_lines > 700:
-            self.log_text.delete("1.0", "80.0")
-            self.log_lines -= 80
-        self.log_text.configure(state="disabled")
+    def _probe_demo_step(self):
+        path = self._compute_path()
+        if any(rule["loss"] == 1 and (rule["from"], rule["to"]) in zip(path, path[1:])
+               for rule in self.network_data["conditions"]):
+            return PROBE_STEPS[3]
+        if self.observe_late_var.get() or self.network_data["conditions"]:
+            return None
+        if path and (path[0], path[-1]) == ("H2", "H1"):
+            return PROBE_STEPS[2]
+        if path == ["H1", "A", "C", "D", "H2"]:
+            return PROBE_STEPS[0]
+        if path == ["H1", "A", "B", "D", "H2"]:
+            return PROBE_STEPS[1]
+        return None
 
-    def _clear_log(self):
+    def _begin_demo_log(self, step):
+        # Finish collecting queued events from the previous operation first.
+        self._consume_records()
+        self.active_demo_step = step
+        self.demo_run_id = self.controller.run_id
+        if step:
+            self.demo_logs[step] = []
+            self.log_view.set(step)
+        else:
+            self.log_view.set(FULL_LOG)
+        self._render_log()
+
+    def _append_log(self, line, fields):
+        full = self.log_view.get() == FULL_LOG
+        trim = len(self.full_log) == self.full_log.maxlen
+        self.full_log.append(line)
+        if full:
+            self.log_text.configure(state="normal")
+            if trim:
+                self.log_text.delete("1.0", "2.0")
+            self.log_text.insert("end", line + "\n")
+            self.log_text.see("end")
+            self.log_text.configure(state="disabled")
+        step = self.active_demo_step
+        if step and fields.get("run_id") == self.demo_run_id:
+            tag = demo_event_tag(step, fields)
+            if tag:
+                evidence = self.demo_logs[step]
+                evidence.append((line, tag))
+                if self.log_view.get() == step:
+                    if len(evidence) == 1:
+                        self._render_log()
+                    else:
+                        self.log_text.configure(state="normal")
+                        self.log_text.insert("end", line + "\n", tag)
+                        self.log_text.configure(state="disabled")
+
+    def _render_log(self, _event=None):
         self.log_text.configure(state="normal")
         self.log_text.delete("1.0", "end")
+        view = self.log_view.get()
+        if view == FULL_LOG:
+            if self.full_log:
+                self.log_text.insert("end", "\n".join(self.full_log) + "\n")
+            self.log_text.see("end")
+        else:
+            evidence = self.demo_logs.get(view)
+            if evidence:
+                for line, tag in evidence:
+                    self.log_text.insert("end", line + "\n", tag)
+            else:
+                message = "Waiting for events..." if view == self.active_demo_step else "Run this demo step to see its events here."
+                self.log_text.insert("end", message)
+            self.log_text.see("1.0")
         self.log_text.configure(state="disabled")
-        self.log_lines = 0
+
+    def _show_full_log(self):
+        self.log_view.set(FULL_LOG)
+        self._render_log()
+
+    def _clear_log(self):
+        self.full_log.clear()
+        self._show_full_log()
 
     def _on_close(self):
         if self.probe_in_flight or self.transfer_in_flight:
