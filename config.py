@@ -41,6 +41,12 @@ class Config:
                 raise ValueError("loss must be in [0, 1] and delay_ms nonnegative")
             if type(rule["seed"]) is not int:
                 raise ValueError("seed must be an integer")
+            if "drop_once" in rule:
+                target = rule["drop_once"]
+                if (not isinstance(target, (list, tuple)) or len(target) != 2
+                        or target[0] not in ("DATA", "ACK")
+                        or type(target[1]) is not int or target[1] < 0):
+                    raise ValueError("drop_once must specify DATA or ACK and a nonnegative sequence")
 
     def get_device(self, device_id):
         return self.data["devices"][device_id]

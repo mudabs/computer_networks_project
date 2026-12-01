@@ -1,10 +1,13 @@
 """Headless tests for transfer metrics and reliable demo scenarios (no Tk window)."""
 import copy
-import random
 import unittest
+from unittest.mock import Mock
 
 from config import Config
-from gui import SCENARIO_LOSS, SCENARIOS, TransferMetrics, build_scenario
+from gui import SCENARIOS, TransferMetrics, build_scenario
+
+from link import LinkSender
+from packet import Packet
 
 
 def ev(name, run_id="run-1", **fields):
@@ -118,13 +121,13 @@ class ScenarioTests(unittest.TestCase):
     def test_dropped_data_loses_packets_on_the_sources_first_hop(self):
         plan = self.plan("dropped_data")
         self.assertEqual(plan["network_data"]["conditions"], [
-            {"from": "H1", "to": "A", "loss": SCENARIO_LOSS, "delay_ms": 0, "seed": 1}])
+            {"from": "H1", "to": "A", "loss": 0, "delay_ms": 0, "seed": 0, "drop_once": ("DATA", 0)}])
         self.assertEqual(plan["route_data"], self.routes_before)
 
     def test_dropped_ack_loses_packets_on_the_destinations_first_hop(self):
         plan = self.plan("dropped_ack")
         self.assertEqual(plan["network_data"]["conditions"], [
-            {"from": "H2", "to": "D", "loss": SCENARIO_LOSS, "delay_ms": 0, "seed": 2}])
+            {"from": "H2", "to": "D", "loss": 0, "delay_ms": 0, "seed": 0, "drop_once": ("ACK", 3)}])
 
     def test_scenarios_follow_the_selected_endpoints(self):
         data = self.plan("dropped_data", "H2", "H1")["network_data"]["conditions"][0]
@@ -173,26 +176,26 @@ class ScenarioTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.plan("normal", "H1", "H1")
 
-    def test_seeded_loss_sequences_give_a_deterministic_completing_run(self):
-        """Replays the stop-and-wait send sequence against each seed's RNG."""
-        def drops(seed, packets, retries):
-            rng, lost = random.Random(seed), 0
-            for _ in range(packets):
-                for _attempt in range(retries + 1):
-                    if rng.random() < SCENARIO_LOSS:
-                        lost += 1
-                    else:
-                        break
-                else:
-                    return None  # a packet ran out of retries
-            return lost
-
+    def test_each_preset_drops_only_the_first_matching_packet(self):
         for name in ("dropped_data", "dropped_ack"):
-            settings = SCENARIOS[name]
-            packets = settings["count"] + 1  # messages + FIN
-            lost = drops(settings["seed"], packets, settings["max_retries"])
-            self.assertEqual(lost, 2, name)  # visible loss, and it completes
-            self.assertEqual(drops(settings["seed"], packets, settings["max_retries"]), lost)
+            with self.subTest(name=name):
+                plan = self.plan(name)
+                rule, = plan["network_data"]["conditions"]
+                config = Config(network_data=plan["network_data"], route_data=plan["route_data"])
+                sock = Mock()
+                sender = LinkSender(sock, config, rule["from"], "demo")
+                packet_type, seq = rule["drop_once"]
+                other_type = "ACK" if packet_type == "DATA" else "DATA"
+                src = rule["from"]
+                dst = "H2" if src == "H1" else "H1"
+                for kind, number in ((other_type, seq), (packet_type, seq + 1),
+                                     (packet_type, seq), (packet_type, seq)):
+                    payload = "demo" if kind == "DATA" else ""
+                    packet = Packet(src, dst, 8, kind, 0, number, payload)
+                    sender.send(packet.to_bytes(), rule["to"])
+                sent = [Packet.from_bytes(call.args[0]) for call in sock.sendto.call_args_list]
+                self.assertEqual([(packet.type, packet.seq) for packet in sent],
+                                 [(other_type, seq), (packet_type, seq + 1), (packet_type, seq)])
 
 
 if __name__ == "__main__":

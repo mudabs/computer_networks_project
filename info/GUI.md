@@ -92,11 +92,17 @@ Each button builds a ready-made, reproducible reliable transfer from the origina
 | Button | What it does | Settings | Expected result |
 |---|---|---|---|
 | **Normal** | Restores normal conditions and routes, then transfers. | 4 messages, 0.3 s timeout, 5 retries | COMPLETE, no retries |
-| **Dropped DATA** | 40% seeded loss on the source's first link, so some DATA packets vanish. | same, loss seed 1 | COMPLETE after 2 retries |
-| **Dropped ACK** | 40% seeded loss on the destination's first link, so some ACKs vanish; the sender re-sends and the receiver sees duplicates. | same, loss seed 2 | COMPLETE after 2 retries, 2 duplicates |
+| **Dropped DATA** | Drops the first DATA packet with sequence 0 on the sender's first link. | Same settings | COMPLETE, 1 retry, 0 duplicates |
+| **Dropped ACK** | Drops the first ACK for the final DATA message (sequence 3) on the receiver's first link. | Same settings | COMPLETE, 1 retry, 1 duplicate |
 | **Unreachable** | The source's first router forgets the route to the destination. | 3 messages, 0.3 s timeout, 2 retries | FAILED after the retries run out (labelled "expected FAILED") |
 
-The loss patterns use fixed seeds, so the same scenario gives the same counters each time (timings can differ slightly). Scenarios are ignored while a probe or transfer is running. Use **Normal** or **Reset all settings** to clear a scenario.
+The two loss presets target one packet per run. Use **Normal** or **Reset all settings** to clear a scenario.
+
+## Demo steps in the Event log
+
+Open **Event log** and use **Demo steps** to revisit the latest evidence for any of the eight presentation steps. Running a recognized step opens its focused view automatically. **Full log** returns to the recent unfiltered events, and **Clear log** clears that view while preserving the demo evidence until you close the GUI.
+
+For steps 1 through 4, send an H1-to-H2 probe on the lower path, switch both directions to B and send again, reverse the endpoints and send again, then use **Force a route drop** and send a probe. Restore H1-to-H2 before running the four reliable presets. For **Dropped ACK**, point out the ACK drop and retransmission at sequence 3, followed by the receiver's duplicate ACK and transfer completion.
 
 ## Best-effort quick scenarios
 
