@@ -596,6 +596,11 @@ class NetworkGUI(tk.Tk):
         root_logger.setLevel(logging.INFO)
         root_logger.addHandler(self.log_handler)
 
+        terminal_handler = logging.StreamHandler()
+        terminal_handler.setFormatter(self.log_handler.formatter)
+        root_logger.addHandler(terminal_handler)
+
+
         self.source_var = tk.StringVar(value="H1")
         self.destination_var = tk.StringVar(value="H2")
         self.message_var = tk.StringVar(value="Hello from the GUI")

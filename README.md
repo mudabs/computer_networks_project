@@ -6,6 +6,28 @@ A small Python network simulator where hosts and routers exchange real UDP packe
 
 CSCI 5500 Computer Networks, Fall 2026 - Group 13.
 
+## Sample Code Snippet
+```python
+import socket
+
+from packet import Packet
+
+packet = Packet(
+    "H1", "H2", 8, "DATA", 1, 0, "Hello from H1"
+)  # Source, destination, hop limit, type, message ID, sequence, payload
+
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    sock.sendto(packet.to_bytes(), ("127.0.0.1", 6001))  # Router A
+```
+## Demo Results
+| GUI scenario | Unique messages delivered | Retries | Observed result |
+|---|---:|---:|---|
+| Normal | 4/4 | 0 | All messages arrived in order. |
+| Dropped DATA | 4/4 | 1 | H1 retransmitted DATA `seq=0` after its first attempt was dropped. |
+| Dropped ACK | 4/4 | 1 | H2 acknowledged the retransmitted final DATA `seq=3` without delivering it twice. |
+| Unreachable | 0/3 | 2 | H1 reached its retry limit and reported failure. |
+
+
 ![The Mini Internet GUI after a Dropped ACK scenario: topology, counters, and controls](docs/images/gui.png)
 
 ## Run the GUI
